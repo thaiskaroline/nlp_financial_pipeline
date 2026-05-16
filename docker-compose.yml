@@ -1,0 +1,181 @@
+version: "3.8"
+
+networks:
+  nlp-net:
+    driver: bridge
+
+volumes:
+  delta-lake-data:
+  airflow-db:
+  prometheus-data:
+  grafana-data:
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.8.1-python3.11
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db/airflow
+    AIRFLOW__CORE__FERNET_KEY: "46BKJoQYlPPOexq0OhDZnIlNepKFf87WFwLt0nfdstY="
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+    NEWSAPI_KEY: "${NEWSAPI_KEY:-your_newsapi_key_here}"
+    DELTA_LAKE_PATH: "/data/delta"
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./ingestion:/opt/airflow/ingestion
+    - ./spark_jobs:/opt/airflow/spark_jobs
+    - delta-lake-data:/data/delta
+  depends_on:
+    airflow-db:
+      condition: service_healthy
+  networks:
+    - nlp-net
+
+services:
+  # ─── Airflow DB ───────────────────────────────────────────────────
+  airflow-db:
+    image: postgres:15
+    container_name: airflow-db
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow-db:/var/lib/postgresql/data
+    networks:
+      - nlp-net
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ─── Airflow Init ─────────────────────────────────────────────────
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        pip install apache-airflow-providers-apache-spark delta-spark newsapi-python pydantic --quiet
+        airflow db upgrade
+        airflow users create --username admin --password admin \
+          --firstname Admin --lastname Admin --role Admin --email admin@example.com
+    restart: "no"
+
+  # ─── Airflow Webserver ────────────────────────────────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    ports:
+      - "8090:8080"
+    command: webserver
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ─── Airflow Scheduler ────────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    command: scheduler
+    restart: unless-stopped
+
+  # ─── Spark ────────────────────────────────────────────────────────
+  spark:
+    build:
+      context: ./spark_jobs
+      dockerfile: Dockerfile
+    container_name: spark-nlp
+    ports:
+      - "4040:4040"
+    volumes:
+      - delta-lake-data:/data/delta
+      - ./spark_jobs:/app
+    environment:
+      DELTA_LAKE_PATH: "/data/delta"
+      NLP_MODEL_NAME: "cardiffnlp/twitter-xlm-roberta-base-sentiment"
+      SPARK_DRIVER_MEMORY: "4g"
+    networks:
+      - nlp-net
+    restart: unless-stopped
+
+  # ─── FastAPI ──────────────────────────────────────────────────────
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: fastapi-nlp
+    ports:
+      - "8000:8000"
+    volumes:
+      - delta-lake-data:/data/delta
+    environment:
+      DELTA_LAKE_PATH: "/data/delta"
+      PROMETHEUS_MULTIPROC_DIR: "/tmp/prometheus"
+    networks:
+      - nlp-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+
+  # ─── Streamlit Dashboard ──────────────────────────────────────────
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: streamlit-dashboard
+    ports:
+      - "8501:8501"
+    environment:
+      API_BASE_URL: "http://api:8000"
+    networks:
+      - nlp-net
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  # ─── Prometheus ───────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.48.0
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    networks:
+      - nlp-net
+    restart: unless-stopped
+
+  # ─── Grafana ──────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.2.0
+    container_name: grafana-nlp
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning
+    networks:
+      - nlp-net
+    depends_on:
+      - prometheus
+    restart: unless-stopped
